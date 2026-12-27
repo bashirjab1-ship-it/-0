@@ -1,7 +1,7 @@
 [app]
-title = النظام المحاسبي تخليص
-package.name = accont
-package.domain = com.bashirjab
+title = نظام البحث بالمراجع
+package.name = search
+package.domain = com.bash
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,ttf,csv,json,db,xml,html
 version = 0.1
