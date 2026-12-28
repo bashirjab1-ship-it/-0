@@ -106,22 +106,19 @@ def arabic_text(text):
 
 # ==================== مسار قاعدة البيانات ====================
 def _get_database_path():
-    p = globals().get('DATABASE_PATH')
-    if p:
-        return p
-    pydroid = '/storage/emulated/0/Bas/costoms.db'
-    if os.path.exists(pydroid):
-        return pydroid
+    """دائماً /storage/emulated/0/Bas/costoms.db — يُنشئ المجلد إن لم يكن موجوداً"""
+    base = '/storage/emulated/0/Bas'
     try:
-        app = App.get_running_app()
-        if app and getattr(app, 'user_data_dir', None):
-            return os.path.join(app.user_data_dir, 'costoms.db')
+        os.makedirs(base, exist_ok=True)
     except Exception:
         pass
-    return pydroid
+    return os.path.join(base, 'costoms.db')
 
 
 database_path = _get_database_path()
+
+
+
 
 
 # ==================== تحويل الصيغ إلى CSV ====================
@@ -388,17 +385,22 @@ def find_similar_columns(existing, new):
 
 
 def count_csv_rows(file_path):
-    """عدّ سريع لعدد الصفوف بدون تحميلها في الذاكرة"""
-    enc = _detect_csv_encoding(file_path)
+    """عدّ سريع للأسطر بالبايتات لتقليل زمن القراءة على الملفات الكبيرة"""
     try:
-        with open(file_path, 'r', encoding=enc, newline='') as f:
-            return max(0, sum(1 for _ in csv.reader(f)) - 1)
+        total_lines = 0
+        with open(file_path, 'rb') as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_lines += chunk.count(b'\n')
+        return max(0, total_lines - 1)
     except Exception:
         return 0
 
 
 def iter_csv_rows(file_path):
-    """مُولّد: يقرأ CSV صفاً بصفاً مع الرأس — لا يحمّل الملف كاملاً في الذاكرة"""
+    """مُولّد أسرع: يقرأ CSV صفاً بصفاً مع فهرسة الأعمدة لتقليل الحمل"""
     enc = _detect_csv_encoding(file_path)
     with open(file_path, 'r', encoding=enc, newline='') as f:
         reader = csv.reader(f)
@@ -406,19 +408,33 @@ def iter_csv_rows(file_path):
             headers = next(reader)
         except StopIteration:
             return
-        headers = [str(h).strip() if h is not None else '' for h in headers]
+        headers = [h.strip() if isinstance(h, str) else (str(h).strip() if h is not None else '') for h in headers]
+        n_cols = len(headers)
+        null_tokens = {'', ' ', 'NULL', 'null', 'None', 'none'}
         yield headers, None  # الرأس أولاً
+
         for row in reader:
-            padded = list(row) + [''] * (len(headers) - len(row))
+            if len(row) < n_cols:
+                row = list(row) + [''] * (n_cols - len(row))
             cleaned = {}
             for i, h in enumerate(headers):
-                v = padded[i] if i < len(padded) else ''
-                if v is not None:
-                    v = str(v).strip()
-                if v in ('', ' ', 'NULL', 'null', 'None', 'none'):
+                v = row[i]
+                if isinstance(v, str):
+                    v = v.strip()
+                    if v in null_tokens:
+                        v = None
+                elif v is None:
                     v = None
+                else:
+                    v = str(v).strip()
+                    if v in null_tokens:
+                        v = None
                 cleaned[h] = v
             yield headers, cleaned
+
+
+
+
 
 
 def read_csv_headers_only(file_path):
@@ -1222,7 +1238,6 @@ class ImportManagerScreen(BoxLayout):
         yes.bind(on_press=go)
         no.bind(on_press=popup.dismiss)
         popup.open()
-
     def _prepare_import(self, file_path):
         """يبدأ عملية الاستيراد في خيط خلفي — يتعامل مع الملفات الكبيرة"""
         logging.info(f"[IMPORT] start: {file_path}")
@@ -1230,7 +1245,6 @@ class ImportManagerScreen(BoxLayout):
 
     def _import_worker(self, file_path):
         try:
-            # 1) قراءة الرأس والتحقق من الأعمدة
             Clock.schedule_once(lambda dt: self._set_status(arabic_text("جاري القراءة..."), (0.2, 0.6, 0.8, 1)), 0)
             headers = read_csv_headers_only(file_path)
             if not headers:
@@ -1239,7 +1253,6 @@ class ImportManagerScreen(BoxLayout):
             total = count_csv_rows(file_path)
             logging.info(f"[IMPORT] headers={len(headers)}, rows≈{total}")
 
-            # 2) التحقق من الأعمدة الجديدة
             with sqlite3.connect(database_path, timeout=30) as conn:
                 table_exists = check_table_exists(conn, 'users')
                 new_columns = []
@@ -1252,40 +1265,38 @@ class ImportManagerScreen(BoxLayout):
                     if new_columns:
                         similar = find_similar_columns(existing, new_columns)
 
-            # 3) إذا توجد أعمدة جديدة → عرض نافذة الاختيار في الخيط الرئيسي
             if new_columns:
                 Clock.schedule_once(lambda dt: self._show_column_mapping(
                     new_columns, file_path, headers, similar
                 ), 0)
                 return
 
-            # 4) لا أعمدة جديدة → استيراد مباشر
-            Clock.schedule_once(lambda dt: self._do_import(file_path, headers, [], {}), 0)
-            if False:
-                pass
+            Clock.schedule_once(lambda dt: self._do_import(file_path, headers, [], {}, total), 0)
         except Exception as e:
             msg = str(e)
             logging.error(f"[IMPORT] {e}", exc_info=True)
             Clock.schedule_once(lambda dt, m=msg: self._show_import_error(m), 0)
 
-    # ==================== الاستيراد الفعلي (دفعات) ====================
-    def _do_import(self, file_path, headers, columns_to_skip, columns_to_map):
+    def _do_import(self, file_path, headers, columns_to_skip, columns_to_map, total_hint=None):
         """الاستيراد الفعلي في خيط خلفي مع دفعات"""
         logging.info(f"[IMPORT] _do_import start: headers={len(headers)}")
         self._set_status(arabic_text("⏳ بدء الاستيراد..."), (0.2, 0.6, 0.8, 1))
         self._set_progress(0)
         threading.Thread(
             target=self._import_run,
-            args=(file_path, headers, columns_to_skip, columns_to_map),
+            args=(file_path, headers, columns_to_skip, columns_to_map, total_hint),
             daemon=True
         ).start()
 
-    def _import_run(self, file_path, headers, columns_to_skip, columns_to_map):
+    def _import_run(self, file_path, headers, columns_to_skip, columns_to_map, total_hint=None):
+        conn = None
         try:
-            # 1. معالجة الأعمدة
+            import time
+            t_start = time.monotonic()
+
             cols_to_insert = [h for h in headers if h not in columns_to_skip]
             target_headers = [columns_to_map.get(h, h) for h in cols_to_insert]
-    
+
             seen = set()
             final_headers = []
             final_sources = []
@@ -1294,108 +1305,125 @@ class ImportManagerScreen(BoxLayout):
                     seen.add(t)
                     final_headers.append(t)
                     final_sources.append(h)
-    
+
             if not final_headers:
                 raise ValueError(arabic_text("لا توجد أعمدة"))
-    
-            # 2. هل يوجد id في CSV؟
-            id_col = None
-            for h in final_headers:
-                if h.lower() == 'id':
-                    id_col = h
-                    break
-            has_id_in_csv = id_col is not None
-            logging.info(f"[IMPORT] has_id_in_csv={has_id_in_csv}, cols={len(final_headers)}")
-    
-            # 3. إنشاء الجدول
-            with sqlite3.connect(database_path, timeout=60) as conn:
-                types = {c: "TEXT" for c in final_headers}
-                create_table_if_not_exists(conn, 'users', types)
-    
-            # 4. حساب max_id (للإضافة)
-            with sqlite3.connect(database_path, timeout=60) as conn:
-                try:
-                    max_id = conn.execute("SELECT MAX(id) FROM users").fetchone()[0] or 0
-                except sqlite3.OperationalError:
-                    max_id = 0
-    
-            # 5. بناء SQL
+
+            has_id_in_csv = any(h.lower() == 'id' for h in final_headers)
+            total = total_hint or count_csv_rows(file_path) or 1
+
+            date_cols = ("تاريخ البيان", "تاريخ الايصال")
+            active_date_cols = [c for c in date_cols if c in final_sources]
+
+            conn = sqlite3.connect(database_path, timeout=60, isolation_level=None)
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA cache_size = -32000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+
+            types = {c: "TEXT" for c in final_headers}
+            create_table_if_not_exists(conn, 'users', types)
+            if check_table_exists(conn, 'users'):
+                add_columns_to_table(conn, 'users', types)
+
             if has_id_in_csv:
                 insert_headers = final_headers
                 insert_sources = final_sources
+                next_id = None
             else:
+                try:
+                    max_id = conn.execute("SELECT MAX(CAST(id AS INTEGER)) FROM users").fetchone()[0] or 0
+                except sqlite3.OperationalError:
+                    max_id = 0
+                next_id = max_id + 1
                 insert_headers = ['id'] + final_headers
                 insert_sources = [None] + final_sources
-    
-            placeholders = ', '.join(['?' for _ in insert_headers])
-            cols_quoted = ', '.join([f'"{c}"' for c in insert_headers])
+
+            placeholders = ', '.join('?' * len(insert_headers))
+            cols_quoted = ', '.join(f'"{c}"' for c in insert_headers)
             insert_sql = f'INSERT INTO users ({cols_quoted}) VALUES ({placeholders})'
-    
-            # 6. الاستيراد
-            total = count_csv_rows(file_path) or 1
-            batch_size = 2000
+
+            cur = conn.cursor()
+            conn.execute("BEGIN IMMEDIATE")
+
+            batch_size = 5000
+            batch = []
             inserted = 0
-            next_id = max_id + 1
-            import time
-            last_update = 0
-    
-            with sqlite3.connect(database_path, timeout=60) as conn:
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = OFF")
-                conn.execute("PRAGMA cache_size = -50000")
-                conn.execute("PRAGMA temp_store = MEMORY")
-                cur = conn.cursor()
-                batch = []
-    
-                for _headers, row in iter_csv_rows(file_path):
-                    if row is None:
-                        continue
-    
-                    for date_col in ("تاريخ البيان", "تاريخ الايصال"):
-                        if date_col in row and row[date_col] is not None:
-                            row[date_col] = validate_date_text(row[date_col])
-    
-                    if has_id_in_csv:
-                        values = [row.get(src) for src in insert_sources]
-                    else:
-                        values = [next_id] + [row.get(src) for src in insert_sources[1:]]
-                        next_id += 1
-    
-                    batch.append(values)
-                    inserted += 1
-    
-                    if len(batch) >= batch_size:
-                        cur.executemany(insert_sql, batch)
-                        conn.commit()
-                        batch = []
-    
-                        now = time.time()
-                        if inserted % 5000 < batch_size or now - last_update > 1:
-                            progress = int(min(100, inserted / total * 100))
-                            Clock.schedule_once(
-                                lambda dt, p=progress, n=inserted, t=total:
-                                    (self._set_progress(p),
-                                     self._set_status(
-                                         arabic_text(f"⏳ استيراد {n:,} / {t:,}"),
-                                         (0.2, 0.6, 0.8, 1))),
-                                0
-                            )
-                            last_update = now
-    
-                if batch:
+            last_update = time.monotonic()
+            sql_time = 0.0
+            sources_tail = insert_sources[1:] if not has_id_in_csv else insert_sources
+
+            for _headers, row in iter_csv_rows(file_path):
+                if row is None:
+                    continue
+
+                for dc in active_date_cols:
+                    val = row.get(dc)
+                    if val is not None:
+                        row[dc] = validate_date_text(val)
+
+                tail_vals = [row.get(src) for src in sources_tail]
+                if has_id_in_csv:
+                    batch.append(tail_vals)
+                else:
+                    batch.append([next_id] + tail_vals)
+                    next_id += 1
+
+                inserted += 1
+
+                if len(batch) >= batch_size:
+                    t_sql = time.monotonic()
                     cur.executemany(insert_sql, batch)
-                    conn.commit()
-    
-                final_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-                logging.info(f"[IMPORT] inserted={inserted}, total={final_count}")
-    
+                    sql_time += time.monotonic() - t_sql
+                    batch.clear()
+
+                    now = time.monotonic()
+                    if now - last_update >= 0.5:
+                        progress = int(min(99, inserted / total * 100))
+                        Clock.schedule_once(
+                            lambda dt, p=progress, n=inserted, t=total: (
+                                self._set_progress(p),
+                                self._set_status(
+                                    arabic_text(f"⏳ استيراد {n:,} / {t:,}"),
+                                    (0.2, 0.6, 0.8, 1),
+                                ),
+                            ),
+                            0,
+                        )
+                        last_update = now
+
+            if batch:
+                t_sql = time.monotonic()
+                cur.executemany(insert_sql, batch)
+                sql_time += time.monotonic() - t_sql
+                batch.clear()
+
+            conn.execute("COMMIT")
+            total_time = time.monotonic() - t_start
+            logging.info(
+                f"[IMPORT] inserted={inserted}, total_time={total_time:.2f}s, sql_time={sql_time:.2f}s"
+            )
+
             self.last_imported_rows = inserted
-            Clock.schedule_once(lambda dt: self._import_success(inserted), 0)
-    
+            Clock.schedule_once(lambda dt, n=inserted: self._import_success(n), 0)
+
         except Exception as e:
+            if conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
             msg = str(e)
             logging.error(f"[IMPORT] {e}", exc_info=True)
             Clock.schedule_once(lambda dt, m=msg: self._show_import_error(m), 0)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 
     def _import_success(self, rows):
         self._set_progress(100)
