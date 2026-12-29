@@ -1289,14 +1289,11 @@ class ImportManagerScreen(BoxLayout):
         ).start()
 
     def _import_run(self, file_path, headers, columns_to_skip, columns_to_map, total_hint=None):
-        conn = None
         try:
-            import time
-            t_start = time.monotonic()
-
+            # 1. معالجة الأعمدة
             cols_to_insert = [h for h in headers if h not in columns_to_skip]
             target_headers = [columns_to_map.get(h, h) for h in cols_to_insert]
-
+    
             seen = set()
             final_headers = []
             final_sources = []
@@ -1305,125 +1302,109 @@ class ImportManagerScreen(BoxLayout):
                     seen.add(t)
                     final_headers.append(t)
                     final_sources.append(h)
-
+    
             if not final_headers:
                 raise ValueError(arabic_text("لا توجد أعمدة"))
-
-            has_id_in_csv = any(h.lower() == 'id' for h in final_headers)
-            total = total_hint or count_csv_rows(file_path) or 1
-
-            date_cols = ("تاريخ البيان", "تاريخ الايصال")
-            active_date_cols = [c for c in date_cols if c in final_sources]
-
-            conn = sqlite3.connect(database_path, timeout=60, isolation_level=None)
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA cache_size = -32000")
-            conn.execute("PRAGMA temp_store = MEMORY")
-
-            types = {c: "TEXT" for c in final_headers}
-            create_table_if_not_exists(conn, 'users', types)
-            if check_table_exists(conn, 'users'):
-                add_columns_to_table(conn, 'users', types)
-
+    
+            # 2. هل يوجد id في CSV؟
+            id_col = None
+            for h in final_headers:
+                if h.lower() == 'id':
+                    id_col = h
+                    break
+            has_id_in_csv = id_col is not None
+            logging.info(f"[IMPORT] has_id_in_csv={has_id_in_csv}, cols={len(final_headers)}")
+    
+            # 3. إنشاء الجدول
+            with sqlite3.connect(database_path, timeout=60) as conn:
+                types = {c: "TEXT" for c in final_headers}
+                create_table_if_not_exists(conn, 'users', types)
+    
+            # 4. حساب max_id (للإضافة)
+            with sqlite3.connect(database_path, timeout=60) as conn:
+                try:
+                    max_id = conn.execute("SELECT MAX(id) FROM users").fetchone()[0] or 0
+                except sqlite3.OperationalError:
+                    max_id = 0
+    
+            # 5. بناء SQL
             if has_id_in_csv:
                 insert_headers = final_headers
                 insert_sources = final_sources
-                next_id = None
             else:
-                try:
-                    max_id = conn.execute("SELECT MAX(CAST(id AS INTEGER)) FROM users").fetchone()[0] or 0
-                except sqlite3.OperationalError:
-                    max_id = 0
-                next_id = max_id + 1
                 insert_headers = ['id'] + final_headers
                 insert_sources = [None] + final_sources
-
-            placeholders = ', '.join('?' * len(insert_headers))
-            cols_quoted = ', '.join(f'"{c}"' for c in insert_headers)
+    
+            placeholders = ', '.join(['?' for _ in insert_headers])
+            cols_quoted = ', '.join([f'"{c}"' for c in insert_headers])
             insert_sql = f'INSERT INTO users ({cols_quoted}) VALUES ({placeholders})'
-
-            cur = conn.cursor()
-            conn.execute("BEGIN IMMEDIATE")
-
-            batch_size = 5000
-            batch = []
+    
+            # 6. الاستيراد — استخدم total_hint إن كان متاحاً
+            total = total_hint or count_csv_rows(file_path) or 1
+            batch_size = 2000
             inserted = 0
-            last_update = time.monotonic()
-            sql_time = 0.0
-            sources_tail = insert_sources[1:] if not has_id_in_csv else insert_sources
-
-            for _headers, row in iter_csv_rows(file_path):
-                if row is None:
-                    continue
-
-                for dc in active_date_cols:
-                    val = row.get(dc)
-                    if val is not None:
-                        row[dc] = validate_date_text(val)
-
-                tail_vals = [row.get(src) for src in sources_tail]
-                if has_id_in_csv:
-                    batch.append(tail_vals)
-                else:
-                    batch.append([next_id] + tail_vals)
-                    next_id += 1
-
-                inserted += 1
-
-                if len(batch) >= batch_size:
-                    t_sql = time.monotonic()
+            next_id = max_id + 1
+            import time
+            last_update = 0
+    
+            with sqlite3.connect(database_path, timeout=60) as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = OFF")
+                conn.execute("PRAGMA cache_size = -50000")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                cur = conn.cursor()
+                batch = []
+    
+                for _headers, row in iter_csv_rows(file_path):
+                    if row is None:
+                        continue
+    
+                    for date_col in ("تاريخ البيان", "تاريخ الايصال"):
+                        if date_col in row and row[date_col] is not None:
+                            row[date_col] = validate_date_text(row[date_col])
+    
+                    if has_id_in_csv:
+                        values = [row.get(src) for src in insert_sources]
+                    else:
+                        values = [next_id] + [row.get(src) for src in insert_sources[1:]]
+                        next_id += 1
+    
+                    batch.append(values)
+                    inserted += 1
+    
+                    if len(batch) >= batch_size:
+                        cur.executemany(insert_sql, batch)
+                        conn.commit()
+                        batch = []
+    
+                        now = time.time()
+                        if inserted % 5000 < batch_size or now - last_update > 1:
+                            progress = int(min(100, inserted / total * 100))
+                            Clock.schedule_once(
+                                lambda dt, p=progress, n=inserted, t=total:
+                                    (self._set_progress(p),
+                                     self._set_status(
+                                         arabic_text(f"⏳ استيراد {n:,} / {t:,}"),
+                                         (0.2, 0.6, 0.8, 1))),
+                                0
+                            )
+                            last_update = now
+    
+                if batch:
                     cur.executemany(insert_sql, batch)
-                    sql_time += time.monotonic() - t_sql
-                    batch.clear()
-
-                    now = time.monotonic()
-                    if now - last_update >= 0.5:
-                        progress = int(min(99, inserted / total * 100))
-                        Clock.schedule_once(
-                            lambda dt, p=progress, n=inserted, t=total: (
-                                self._set_progress(p),
-                                self._set_status(
-                                    arabic_text(f"⏳ استيراد {n:,} / {t:,}"),
-                                    (0.2, 0.6, 0.8, 1),
-                                ),
-                            ),
-                            0,
-                        )
-                        last_update = now
-
-            if batch:
-                t_sql = time.monotonic()
-                cur.executemany(insert_sql, batch)
-                sql_time += time.monotonic() - t_sql
-                batch.clear()
-
-            conn.execute("COMMIT")
-            total_time = time.monotonic() - t_start
-            logging.info(
-                f"[IMPORT] inserted={inserted}, total_time={total_time:.2f}s, sql_time={sql_time:.2f}s"
-            )
-
+                    conn.commit()
+    
+                final_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                logging.info(f"[IMPORT] inserted={inserted}, total={final_count}")
+    
             self.last_imported_rows = inserted
-            Clock.schedule_once(lambda dt, n=inserted: self._import_success(n), 0)
-
+            Clock.schedule_once(lambda dt: self._import_success(inserted), 0)
+    
         except Exception as e:
-            if conn is not None:
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
             msg = str(e)
             logging.error(f"[IMPORT] {e}", exc_info=True)
             Clock.schedule_once(lambda dt, m=msg: self._show_import_error(m), 0)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-
+    
 
     def _import_success(self, rows):
         self._set_progress(100)
@@ -1630,6 +1611,64 @@ class ImportManagerScreen(BoxLayout):
             )
         
         btn_confirm.bind(on_press=on_confirm)
+        btn_cancel.bind(on_press=lambda _: popup.dismiss())
+        popup.open()
+    
+    
+    def _choose_existing_column(self, new_col, existing_columns, map_btn, column_states):
+        """نافذة اختيار عمود موجود للتعيين"""
+        font = 'ArabicFont' if USE_CUSTOM_FONT else ''
+        
+        layout = BoxLayout(orientation='vertical', padding=dp(15), spacing=dp(10))
+        layout.add_widget(Label(
+            text=arabic_text(f"اختر عموداً موجوداً لـ '{new_col}':"),
+            font_name=font, font_size='14sp', bold=True,
+            size_hint_y=None, height=dp(40)
+        ))
+        
+        scroll = ScrollView(size_hint=(1, 0.75))
+        grid = GridLayout(cols=1, spacing=dp(3), size_hint_y=None)
+        grid.bind(minimum_height=grid.setter('height'))
+        
+        popup_holder = {'popup': None}
+        
+        for existing_col in existing_columns:
+            btn = Button(
+                text=arabic_text(existing_col),
+                font_name=font, font_size='13sp',
+                size_hint_y=None, height=dp(45),
+                background_normal='', background_color=(0.9, 0.95, 1, 1),
+                color=(0.1, 0.1, 0.1, 1), halign='right'
+            )
+            
+            def make_choose(ec):
+                def on_choose(inst):
+                    column_states[new_col]['selected_map'] = ec
+                    map_btn.text = arabic_text(f"🔄 {ec}")
+                    if popup_holder['popup']:
+                        popup_holder['popup'].dismiss()
+                return on_choose
+            
+            btn.bind(on_press=make_choose(existing_col))
+            grid.add_widget(btn)
+        
+        scroll.add_widget(grid)
+        layout.add_widget(scroll)
+        
+        btn_cancel = Button(
+            text=arabic_text("إلغاء"),
+            font_name=font, size_hint_y=None, height=dp(45),
+            background_normal='', background_color=(0.8, 0.3, 0.3, 1)
+        )
+        layout.add_widget(btn_cancel)
+        
+        popup = Popup(
+            title=arabic_text("اختيار عمود موجود"),
+            content=layout,
+            size_hint=(0.85, 0.7),
+            title_font=font
+        )
+        popup_holder['popup'] = popup
         btn_cancel.bind(on_press=lambda _: popup.dismiss())
         popup.open()
     
