@@ -3,7 +3,7 @@ title = نظام البحث بالمراجع
 package.name = search
 package.domain = com.bash
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas,ttf,csv,json,db,xml,html,txt,kay
+source.include_exts = py,png,jpg,kv,atlas,ttf,csv,json,db,xml,html,txt,key
 version = 0.1
 
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.3.0,openpyxl,arabic-reshaper,python-bidi,plyer
