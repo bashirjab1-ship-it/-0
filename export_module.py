@@ -3,7 +3,7 @@ import os
 import sqlite3
 import threading
 from datetime import datetime
-import pandas as pd
+
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
@@ -319,7 +319,6 @@ class ExportScreen(BoxLayout):
         self.excel_btn.bind(on_press=self.export_to_excel)
         self.add_widget(self.excel_btn)
 
-        # شريط تقدم مدمج في الشاشة أيضاً (إضافة للنافذة المنبثقة)
         progress_box = BoxLayout(orientation='vertical', size_hint=(1, None), height=dp(58), spacing=dp(4))
         self.inline_progress_label = StyledLabel(
             text=reshape_text('الجاهزية: 0% (المتبقي: 0)'),
@@ -551,11 +550,17 @@ class ExportScreen(BoxLayout):
 
         def worker():
             try:
-                with sqlite3.connect(database_path) as conn:
-                    df = pd.read_sql_query(query, conn, params=params)
+                from openpyxl import Workbook
+                from openpyxl.utils import get_column_letter
 
-                total = len(df)
-                if df.empty:
+                with sqlite3.connect(database_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute(query, params)
+                    columns = [d[0] for d in cursor.description]
+                    rows = cursor.fetchall()
+
+                total = len(rows)
+                if total == 0:
                     Clock.schedule_once(
                         lambda _dt: self._finish_export_ui(False, 'لا توجد بيانات للتصدير!'),
                         0,
@@ -567,29 +572,44 @@ class ExportScreen(BoxLayout):
                     fallback_filename=os.path.basename(desired_xlsx),
                 )
 
+                wb = Workbook()
+                ws = wb.active
+                ws.title = 'Data'
+
+                ws.append(columns)
+                max_lens = [max(len(str(col or '')), 10) for col in columns]
+
+                step = max(1, total // 100)
+                for idx, row in enumerate(rows, start=1):
+                    clean_row = ['' if val is None else val for val in row]
+                    ws.append(clean_row)
+
+                    for i, val in enumerate(clean_row):
+                        if i < len(max_lens):
+                            val_len = len(str(val))
+                            if val_len > max_lens[i]:
+                                max_lens[i] = val_len
+
+                    if idx % step == 0 or idx == total:
+                        Clock.schedule_once(
+                            lambda _dt, e=idx, t=total: self._update_progress_ui(
+                                e, t, 'جاري إنشاء ملف Excel...'
+                            ),
+                            0,
+                        )
+
                 Clock.schedule_once(
-                    lambda _dt, t=total: self._update_progress_ui(int(t * 0.2), t, 'جاري إنشاء ملف Excel...'),
+                    lambda _dt, t=total: self._update_progress_ui(
+                        t, t, 'جاري ضبط عرض الأعمدة وحفظ الملف...'
+                    ),
                     0,
                 )
 
-                with pd.ExcelWriter(final_xlsx_path, engine='openpyxl') as writer:
-                    df.to_excel(writer, index=False, sheet_name='Data')
-                    ws = writer.sheets['Data']
+                for i, max_len in enumerate(max_lens, start=1):
+                    letter = get_column_letter(i)
+                    ws.column_dimensions[letter].width = min(max_len + 2, 50)
 
-                    Clock.schedule_once(
-                        lambda _dt, t=total: self._update_progress_ui(int(t * 0.7), t, 'جاري ضبط عرض الأعمدة...'),
-                        0,
-                    )
-
-                    for col in ws.columns:
-                        letter = col[0].column_letter
-                        max_len = max((len(str(c.value or '')) for c in col), default=10)
-                        ws.column_dimensions[letter].width = min(max_len + 2, 50)
-
-                Clock.schedule_once(
-                    lambda _dt, t=total: self._update_progress_ui(t, t, 'اكتمل التصدير.'),
-                    0,
-                )
+                wb.save(final_xlsx_path)
 
                 msg = f"تم تصدير {total} سجل إلى Excel:\n{final_xlsx_path}"
                 Clock.schedule_once(
