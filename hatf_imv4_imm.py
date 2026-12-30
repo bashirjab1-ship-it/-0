@@ -1,4 +1,6 @@
 import sqlite3
+import os
+
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
@@ -10,25 +12,38 @@ from kivy.core.text import LabelBase
 from kivy.core.window import Window
 from kivy.graphics import Color, Rectangle
 from kivy.metrics import dp
+from kivy.resources import resource_find
+
 import arabic_reshaper
 from bidi.algorithm import get_display
-import os
 
-# تعيين خلفية النافذة غير شفافة
-Window.clearcolor = (0.95, 0.95, 0.95, 1)  # خلفية رمادية فاتحة غير شفافة
+# خلفية النافذة
+Window.clearcolor = (0.95, 0.95, 0.95, 1)
 
-# تسجيل الخط العربي
-try:
-    ARABIC_FONT_PATH = '/storage/emulated/0/Bas/Fonts/Amiri-1.001/Amiri-1.001/Amiri-Bold.ttf'
-    if os.path.exists(ARABIC_FONT_PATH):
-        LabelBase.register(name='ArabicFont', fn_regular=ARABIC_FONT_PATH)
-        FONT_NAME = 'ArabicFont'
-    else:
-        FONT_NAME = 'Arial'
-except:
-    FONT_NAME = 'Arial'
 
-# ألوان التطبيق
+def register_arabic_font_safe():
+    if 'ArabicFont' in LabelBase._fonts:
+        return 'ArabicFont'
+
+    candidates = [
+        resource_find('fonts/Amiri-Bold.ttf'),
+        resource_find('fonts/Amiri-Regular.ttf'),
+        '/system/fonts/NotoNaskhArabic-Regular.ttf',
+        '/system/fonts/DroidNaskh-Regular.ttf',
+        '/system/fonts/NotoSansArabic-Regular.ttf',
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p):
+            try:
+                LabelBase.register(name='ArabicFont', fn_regular=p)
+                return 'ArabicFont'
+            except Exception:
+                continue
+    return 'Roboto'
+
+
+FONT_NAME = register_arabic_font_safe()
+
 COLORS = {
     'primary': (0.2, 0.6, 0.8, 1),
     'success': (0.2, 0.8, 0.4, 1),
@@ -37,18 +52,18 @@ COLORS = {
     'background': (0.95, 0.95, 0.95, 1),
     'white': (1, 1, 1, 1),
     'dark': (0.2, 0.2, 0.2, 1),
-    'delete': (0.9, 0.3, 0.3, 1)  # لون الحذف
+    'delete': (0.9, 0.3, 0.3, 1),
 }
+
 
 def reshape_text(text):
     """إعادة تشكيل النص العربي"""
     try:
         if text:
-            reshaped_text = arabic_reshaper.reshape(text)
-            bidi_text = get_display(reshaped_text)
-            return bidi_text
+            reshaped = arabic_reshaper.reshape(text)
+            return get_display(reshaped)
         return text
-    except:
+    except Exception:
         return text
 
 class StyledButton(Button):

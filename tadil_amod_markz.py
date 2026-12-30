@@ -17,11 +17,33 @@ from bidi.algorithm import get_display
 Window.clearcolor = (0.95, 0.95, 0.95, 1)  # خلفية رمادية فاتحة غير شفافة
 
 # تأكد من صحة مسار الخط العربي
-ARABIC_FONT_PATH = '/storage/emulated/0/Bas/Fonts/Amiri-1.001/Amiri-1.001/Amiri-Bold.ttf'
-if not os.path.exists(ARABIC_FONT_PATH):
-    raise Exception(f"الخط العربي غير موجود في المسار: {ARABIC_FONT_PATH}")
+from kivy.resources import resource_find
 
-LabelBase.register(name='ArabicFont', fn_regular=ARABIC_FONT_PATH)
+
+def register_arabic_font_safe():
+    if 'ArabicFont' in LabelBase._fonts:
+        return 'ArabicFont'
+
+    candidates = [
+        resource_find('fonts/Amiri-Bold.ttf'),
+        resource_find('fonts/Amiri-Regular.ttf'),
+        '/storage/emulated/0/Bas/Fonts/Amiri-1.001/Amiri-1.001/Amiri-Bold.ttf',
+        '/storage/emulated/0/Bas/fonts/Amiri-Regular.ttf',
+        '/system/fonts/NotoNaskhArabic-Regular.ttf',
+        '/system/fonts/DroidNaskh-Regular.ttf',
+        '/system/fonts/NotoSansArabic-Regular.ttf',
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p):
+            try:
+                LabelBase.register(name='ArabicFont', fn_regular=p)
+                return 'ArabicFont'
+            except Exception:
+                pass
+    return 'Roboto'
+
+
+FONT_NAME = register_arabic_font_safe()
 
 # دالة معالجة النص العربي مع تحسينات
 def arabic_text(text):

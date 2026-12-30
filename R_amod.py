@@ -1,49 +1,74 @@
+import os
 import sqlite3
+
+from kivy.core.text import LabelBase
+from kivy.core.window import Window
+from kivy.graphics import Color, Line, Rectangle
+from kivy.metrics import dp
+from kivy.resources import resource_find
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
-from kivy.uix.gridlayout import GridLayout
-from kivy.uix.button import Button
-from kivy.core.text import LabelBase
-from kivy.graphics import Color, Rectangle, Line
-from kivy.metrics import dp
+from kivy.utils import platform
+
 import arabic_reshaper
 from bidi.algorithm import get_display
-from kivy.core.window import Window
-import os
-
 
 # إعدادات النافذة
 Window.clearcolor = (0.95, 0.95, 0.95, 1)
 
-# مسارات الخطوط العربية المحتملة
-ARABIC_FONT_PATHS = [
-    "/storage/emulated/0/Bas/Fonts/arial/arfonts-arial.ttf",
-    "/storage/emulated/0/Bas/Fonts/Amiri-1.001/Amiri-1.001/Amiri-Regular.ttf",
-    "/storage/emulated/0/Bas/Fonts/arabic_font.ttf"
-]
-
-# البحث عن خط عربي متاح
-ARABIC_FONT_PATH = None
-for font_path in ARABIC_FONT_PATHS:
-    if os.path.exists(font_path):
-        ARABIC_FONT_PATH = font_path
-        break
-
-# تسجيل الخط العربي إذا وجد
 FONT_LOADED = False
-if ARABIC_FONT_PATH:
-    try:
-        LabelBase.register(name='ArabicFont', fn_regular=ARABIC_FONT_PATH)
-        FONT_LOADED = True
-        print(f"✅ تم تسجيل الخط العربي: {ARABIC_FONT_PATH}")
-    except Exception as e:
-        print(f"⚠️ تعذر تحميل الخط العربي: {e}")
-        FONT_LOADED = False
-else:
-    print("⚠️ لم يتم العثور على أي خط عربي")
+FONT_NAME = 'Roboto'
 
-# ألوان التطبيق
+
+def register_arabic_font_safe():
+    global FONT_LOADED
+
+    if 'ArabicFont' in LabelBase._fonts:
+        FONT_LOADED = True
+        return 'ArabicFont'
+
+    candidates = [
+        resource_find('fonts/Amiri-Bold.ttf'),
+        resource_find('fonts/Amiri-Regular.ttf'),
+    ]
+
+    # مسارات نظام Android
+    if platform == 'android':
+        candidates += [
+            '/system/fonts/NotoNaskhArabic-Regular.ttf',
+            '/system/fonts/DroidNaskh-Regular.ttf',
+            '/system/fonts/NotoSansArabic-Regular.ttf',
+        ]
+    else:
+        candidates += [
+            '/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf',
+            '/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf',
+        ]
+
+    for p in candidates:
+        if p and os.path.isfile(p):
+            try:
+                LabelBase.register(name='ArabicFont', fn_regular=p)
+                FONT_LOADED = True
+                return 'ArabicFont'
+            except Exception as e:
+                print(f"فشل تحميل الخط {p}: {e}")
+
+    print("⚠️ لم يتم العثور على خط عربي - سيتم استخدام Roboto")
+    return 'Roboto'
+
+
+FONT_NAME = register_arabic_font_safe()
+
+
+def get_font_name():
+    """الحصول على اسم الخط"""
+    return FONT_NAME if FONT_LOADED else None
+
+
 COLORS = {
     'primary': (0.2, 0.6, 0.8, 1),
     'secondary': (0.3, 0.7, 0.9, 1),
@@ -55,20 +80,19 @@ COLORS = {
     'info': (0.4, 0.7, 1, 1),
     'background': (0.95, 0.95, 0.95, 1),
     'card_bg': (1, 1, 1, 1),
-    'border': (0.8, 0.8, 0.8, 1)
+    'border': (0.8, 0.8, 0.8, 1),
 }
 
-def get_font_name():
-    """الحصول على اسم الخط"""
-    return 'ArabicFont' if FONT_LOADED else None
 
 def arabic_text(text):
     """تحويل النص العربي للتظهر بشكل صحيح"""
     try:
-        reshaped_text = arabic_reshaper.reshape(str(text))
-        bidi_text = get_display(reshaped_text)
-        return bidi_text
-    except:
+        s = str(text)
+        if s.isdigit():
+            return s
+        reshaped = arabic_reshaper.reshape(s)
+        return get_display(reshaped)
+    except Exception:
         return str(text)
 
 class StyledButton(Button):
